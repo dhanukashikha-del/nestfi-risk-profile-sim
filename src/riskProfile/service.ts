@@ -14,7 +14,7 @@ import {
   NeedInput,
 } from './engine';
 import { IRiskProfileStore } from './db';
-import { checkOpening, OpeningResult } from './opening';
+import { checkOpening, OpeningResult, tradingDaysBetween, LEVEL_11_WAIT_FROM_LEVEL } from './opening';
 
 const ENGINE_VERSION = '1.0.0';
 const QUESTION_BANK_VERSION = '2026-10-01';
@@ -319,7 +319,7 @@ export class RiskProfileService {
     // Clear drafts
     inv.draft_answers.clear();
 
-    // The risk profile confirm counts as the first monthly check, then the first level may open.
+    // The risk profile confirm counts as confirming the answers, then the first level may open.
     // The result screen never says which levels are open; Invest reads that separately.
     const prior = this.db.findOpeningState(investorId);
     this.db.upsertOpeningState({
@@ -327,6 +327,7 @@ export class RiskProfileService {
       highest_open_level: prior?.highest_open_level ?? 0,
       last_opened_on: prior?.last_opened_on ?? null,
       last_check_on: now.toISOString(),
+      first_invest_at_level10_on: prior?.first_invest_at_level10_on ?? null,
     });
     this.applyOpening(investorId, learnLevel, now);
 
@@ -442,12 +443,11 @@ export class RiskProfileService {
   }
 
   // ---- shared: which levels are open to invest
-  // One check, used by confirm, can-invest, the monthly check and the daily run.
+  // One check, used by confirm, can-invest, investing and the daily run.
   applyOpening(
     investorId: string,
     learnLevel: number,
     now: Date = new Date(),
-    overrides: { daysSinceLastOpened?: number } = {},
   ): OpeningResult {
     const profile = this.db.latestProfile(investorId);
     if (!profile) throw new ApiError(404, 'No profile yet');
@@ -464,8 +464,8 @@ export class RiskProfileService {
       riskProfileLevel: profile.earned_level,
       learnLevel,
       highestOpenLevel: state.highest_open_level,
-      daysSinceFirstInvestAtHighest: overrides.daysSinceLastOpened ??
-        (state.first_invest_at_highest_on ? daysSince(state.first_invest_at_highest_on) : null),
+      tradingDaysSinceFirstInvestAtLevel10: state.first_invest_at_level10_on
+        ? tradingDaysBetween(new Date(state.first_invest_at_level10_on), now) : null,
       monthsSinceConfirmed: Math.floor(daysSince(state.last_check_on) / 30.4375),
       monthsSinceProfile: Math.floor(daysSince(profile.assessed_on) / 30.4375),
     });
@@ -481,7 +481,6 @@ export class RiskProfileService {
         ...state,
         highest_open_level: result.highestOpenLevel,
         last_opened_on: result.opened ? now.toISOString() : state.last_opened_on,
-        first_invest_at_highest_on: result.opened ? null : state.first_invest_at_highest_on ?? null,
       });
     }
     return result;
@@ -524,7 +523,7 @@ export class RiskProfileService {
   }
 
   // ---- Investing at a level. Checks the level is open, asks for consent above the risk profile
-  // level, and starts the 30 days whenever money moves to a new level.
+  // level, and starts the wait before Level 11 at the first investment at Level 10.
   recordInvestment(
     investorId: string,
     input: { level: number; learnLevel: number; consent?: { riskProfileLevel: number; levelChosen: number; profileVersion: number } },
@@ -555,69 +554,11 @@ export class RiskProfileService {
         risk_profile_version: profile.profile_version,
       });
     }
-    const startsClock = input.level === state.highest_open_level && !state.first_invest_at_highest_on;
+    const startsClock = input.level === LEVEL_11_WAIT_FROM_LEVEL && !state.first_invest_at_level10_on;
     if (startsClock) {
-      this.db.upsertOpeningState({ ...state, first_invest_at_highest_on: now.toISOString() });
+      this.db.upsertOpeningState({ ...state, first_invest_at_level10_on: now.toISOString() });
     }
     return { placed: true, warningNeeded: false, level: input.level, clockStarted: startsClock };
-  }
-
-  // ---- 8. POST /risk-profile/monthly-check
-  // Nothing changed: the check is saved, then the shared check runs. It never rewrites the
-  // risk profile and never raises the risk profile level; it can only open the next level.
-  monthlyCheck(
-    investorId: string,
-    input: { nothingChanged: boolean; learnLevel: number; daysAtLevel?: number },
-    now: Date = new Date(),
-  ) {
-    this.guardAdult(investorId);
-    const profile = this.db.latestProfile(investorId);
-    if (!profile) throw new ApiError(404, 'No profile yet');
-
-    this.db.insertMonthlyCheck({
-      investor_id: investorId,
-      checked_on: now.toISOString(),
-      nothing_changed: input.nothingChanged,
-      risk_profile_version: profile.profile_version,
-    });
-
-    const before = this.db.findOpeningState(investorId)?.highest_open_level ?? 0;
-
-    if (!input.nothingChanged) {
-      return { moved: false, action: 'update_required' as const, level: before, reasons: [] };
-    }
-
-    const state = this.db.findOpeningState(investorId);
-    this.db.upsertOpeningState({
-      investor_id: investorId,
-      highest_open_level: state?.highest_open_level ?? 0,
-      last_opened_on: state?.last_opened_on ?? null,
-      last_check_on: now.toISOString(),
-    });
-
-    const opening = this.applyOpening(investorId, input.learnLevel, now, {
-      daysSinceLastOpened: input.daysAtLevel,
-    });
-
-    if (opening.opened) {
-      const levelRow = getLevels().find(l => l.level === opening.highestOpenLevel)!;
-      return {
-        moved: true,
-        action: 'promoted' as const,
-        previousLevel: before,
-        newLevel: opening.highestOpenLevel,
-        level: opening.highestOpenLevel,
-        largestFall: levelRow.worst_fall_rs_per_lakh,
-        reasons: [],
-      };
-    }
-    return {
-      moved: false,
-      action: 'no_change' as const,
-      level: opening.highestOpenLevel,
-      nextLevel: opening.nextLevel,
-      reasons: opening.waitsFor,
-    };
   }
 
   // ---- 5. POST /risk-profile/email/resend
