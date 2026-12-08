@@ -55,8 +55,8 @@ export interface OpeningStateRow {
   investor_id: string;
   highest_open_level: number;     // 0 = nothing open
   last_opened_on: string | null;  // ISO date of the last opening
-  last_check_on: string;          // ISO date of the last monthly check (risk profile confirm counts)
-  first_invest_at_highest_on?: string | null; // ISO date of the first investment at the highest open level; reset when a new level opens
+  last_check_on: string;          // ISO date the answers were last confirmed (risk profile confirm or review)
+  first_invest_at_level10_on?: string | null; // ISO date of the first investment at Level 10; starts the wait before Level 11
 }
 
 // Written once per order placed above the risk profile level, never edited.
@@ -76,14 +76,6 @@ export interface LevelOpeningRow {
   opened_on: string;
   level_before: number;
   level_after: number;
-  risk_profile_version: number;
-}
-
-// Written once per monthly check, never edited.
-export interface MonthlyCheckRow {
-  investor_id: string;
-  checked_on: string;
-  nothing_changed: boolean;
   risk_profile_version: number;
 }
 
@@ -112,7 +104,6 @@ export interface IRiskProfileStore {
   findOpeningState(investorId: string): OpeningStateRow | undefined;
   upsertOpeningState(row: OpeningStateRow): void;
   insertLevelOpening(row: LevelOpeningRow): void;
-  insertMonthlyCheck(row: MonthlyCheckRow): void;
   insertConsent(row: ConsentRow): void;
 }
 
@@ -189,7 +180,6 @@ export class RiskProfileDB implements IRiskProfileStore {
 
   opening_state: OpeningStateRow[] = [];
   level_openings: LevelOpeningRow[] = [];
-  monthly_checks: MonthlyCheckRow[] = [];
 
   findOpeningState(investorId: string): OpeningStateRow | undefined {
     return this.opening_state.find(r => r.investor_id === investorId);
@@ -203,10 +193,6 @@ export class RiskProfileDB implements IRiskProfileStore {
 
   insertLevelOpening(row: LevelOpeningRow): void {
     this.level_openings.push(row);
-  }
-
-  insertMonthlyCheck(row: MonthlyCheckRow): void {
-    this.monthly_checks.push(row);
   }
 
   consents: ConsentRow[] = [];

@@ -45,7 +45,6 @@ docker run -p 3000:3000 nestfi-sim
 | 5 | `/api/risk-profile/email/resend` | POST | Resend the summary email |
 | 6 | `/api/risk-profile/update` | POST | Start an update (draft from last profile) |
 | 7 | `/api/risk-profile/can-invest` | GET | Can the investor proceed? |
-| 8 | `/api/risk-profile/monthly-check` | POST | Monthly progression: one rung if Learn is done |
 | 9 | `/api/risk-profile/status` | GET | Per-person status for every screen |
 | 10 | `/api/investment-flows/:flow/enter` | POST | Entry gate for Learn and invest, Goals, Build your own |
 | — | `/api/reset` | POST | Clear the store (simulator only) |
@@ -60,3 +59,9 @@ docker run -p 3000:3000 nestfi-sim
 ## No numbers in code
 
 Every point value, band boundary, curve constant and level cap comes from `config/riskProfile/`. A change to a question or a point value is a CSV edit.
+
+## Level opening rules (8 Dec 2026)
+
+- Levels 1 to 10 have no waiting time. A finished level up to the risk profile level opens the day it is finished.
+- Level 11 opens 10 trading days after the first investment at Level 10. The number of days is configuration (`LEVEL_11_WAIT_TRADING_DAYS` in `src/riskProfile/opening.ts`). Trading days are counted Monday to Friday here; the app's backend should use the exchange calendar.
+- The monthly check is removed, along with its endpoint. Answers unconfirmed for 13 months still hold back new levels.
