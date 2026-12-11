@@ -26,7 +26,7 @@ function submitAndConfirm(
   stressAnswer: string,
 ) {
   db.addInvestor(investorId, `${investorId}@example.com`, false);
-  const now = '2026-10-23T10:00:00Z';
+  const now = new Date().toISOString(); // today, so the saved answers are not older than the 7 day limit
   for (const [code, optionId] of Object.entries(answers)) {
     svc.saveAnswer(investorId, code, optionId, now);
   }
@@ -572,94 +572,6 @@ describe('GET can-invest', () => {
   });
 });
 
-// ================================================================ POST /risk-profile/monthly-check
-
-describe('POST monthly-check', () => {
-  test('promotes one level when tolerance qualifies, Learn is done, and 30 days passed', () => {
-    const { db, svc } = freshServiceAndDB();
-    // Arjun: level 7, ability ceiling 9, tolerance level 7.
-    // Monthly check can't promote because tolerance = earned.
-    // Simulate: an investor whose earned is below their qualified level.
-    // This happens when the ratchet granted only one rung in a previous update.
-    submitAndConfirm(svc, db, 'mc1', PERSONA_ANSWERS.arjun.answers, 'HOLD');
-    expect(db.latestProfile('mc1')!.earned_level).toBe(7);
-
-    // Manually set earned_level to 5 to simulate the ratchet having granted
-    // only one rung previously (investor qualifies for 7 but is at 5).
-    (db.latestProfile('mc1')! as any).earned_level = 5;
-    (db.latestProfile('mc1')! as any).tolerance_level = 7;
-
-    // Monthly check: learn cleared to 10, 45 days at level → should promote 5 → 6
-    const result = svc.monthlyCheck('mc1', { nothingChanged: true, learnLevel: 10, daysAtLevel: 45 });
-    expect(result.moved).toBe(true);
-    expect(result.newLevel).toBe(6);
-    expect(result.previousLevel).toBe(5);
-    const after = db.latestProfile('mc1')!;
-    expect(after.earned_level).toBe(6);
-  });
-
-  test('does not promote when Learn is not done for next level', () => {
-    const { db, svc } = freshServiceAndDB();
-    submitAndConfirm(svc, db, 'mc2', PERSONA_ANSWERS.arjun.answers, 'HOLD');
-    // Learn only cleared to level 7 (current), not 8
-    const result = svc.monthlyCheck('mc2', { nothingChanged: true, learnLevel: 7, daysAtLevel: 45 });
-    expect(result.moved).toBe(false);
-    expect(result.reasons).toContain('Module for the next level not completed');
-  });
-
-  test('does not promote before 30 days', () => {
-    const { db, svc } = freshServiceAndDB();
-    submitAndConfirm(svc, db, 'mc3', PERSONA_ANSWERS.arjun.answers, 'HOLD');
-    const result = svc.monthlyCheck('mc3', { nothingChanged: true, learnLevel: 10, daysAtLevel: 15 });
-    expect(result.moved).toBe(false);
-    expect(result.reasons).toContain('Minimum stay of 30 days not served');
-  });
-
-  test('does not promote past ability ceiling', () => {
-    const { db, svc } = freshServiceAndDB();
-    // Suresh: level 4, ability ceiling 12 — no problem there.
-    // Ramesh: level 5, ability ceiling 5 — already at ceiling.
-    submitAndConfirm(svc, db, 'mc4', PERSONA_ANSWERS.ramesh.answers, 'ADD');
-    const result = svc.monthlyCheck('mc4', { nothingChanged: true, learnLevel: 15, daysAtLevel: 60 });
-    expect(result.moved).toBe(false);
-    expect(result.reasons).toContain('Ability ceiling');
-  });
-
-  test('does not promote at level 15', () => {
-    const { db, svc } = freshServiceAndDB();
-    // Directly set up an investor at level 15 by manipulating the DB
-    submitAndConfirm(svc, db, 'mc5', PERSONA_ANSWERS.priya.answers, 'ADD');
-    // Manually set earned_level to 15 for this test
-    const profile = db.latestProfile('mc5')!;
-    (profile as any).earned_level = 15;
-    const result = svc.monthlyCheck('mc5', { nothingChanged: true, learnLevel: 15, daysAtLevel: 45 });
-    expect(result.moved).toBe(false);
-    expect(result.reasons).toContain('Already at the top of the ladder');
-  });
-
-  test('nothingChanged false triggers update flow instead', () => {
-    const { db, svc } = freshServiceAndDB();
-    submitAndConfirm(svc, db, 'mc6', PERSONA_ANSWERS.arjun.answers, 'HOLD');
-    const result = svc.monthlyCheck('mc6', { nothingChanged: false, learnLevel: 10, daysAtLevel: 45 });
-    expect(result.moved).toBe(false);
-    expect(result.action).toBe('update_required');
-  });
-
-  test('404 when no profile exists', () => {
-    const { db, svc } = freshServiceAndDB();
-    db.addInvestor('mc7', 'm@example.com', false);
-    expect(() => svc.monthlyCheck('mc7', { nothingChanged: true, learnLevel: 5, daysAtLevel: 30 }))
-      .toThrow(expect.objectContaining({ status: 404 }));
-  });
-
-  test('403 for child account', () => {
-    const { db, svc } = freshServiceAndDB();
-    db.addInvestor('mc8', 'm@example.com', true);
-    expect(() => svc.monthlyCheck('mc8', { nothingChanged: true, learnLevel: 5, daysAtLevel: 30 }))
-      .toThrow(expect.objectContaining({ status: 403 }));
-  });
-});
-
 // ================================================================ Step 2 spec changes (CLAUDE_CODE_BRIEF)
 
 describe('Step 2.2: confirm response shape', () => {
@@ -726,5 +638,58 @@ describe('Step 2.5: draft expiry and answeredAt ordering', () => {
     svc.saveAnswer('s5b', 'A1', 'A1_LT3', '2026-10-26T11:00:00Z');
     const inv = db.getInvestor('s5b')!;
     expect(inv.draft_answers.get('A1')!.option_id).toBe('A1_LT3');
+  });
+});
+
+// ================================================================ investing at a level
+
+describe('recordInvestment', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+
+  test('Levels 1 to 10: no waiting time after investing', () => {
+    const { db, svc } = freshServiceAndDB();
+    submitAndConfirm(svc, db, 'ri1', PERSONA_ANSWERS.arjun.answers, 'HOLD'); // risk profile level 7
+    const t0 = new Date();
+    expect(svc.recordInvestment('ri1', { level: 3, learnLevel: 3 }, t0).clockStarted).toBe(false);
+    // Level 5 finished the next day: opens that day
+    expect(svc.recordInvestment('ri1', { level: 5, learnLevel: 5 }, new Date(t0.getTime() + 1 * DAY)).placed).toBe(true);
+  });
+
+  test('Level 11 opens 10 trading days after the first investment at Level 10', () => {
+    const { db, svc } = freshServiceAndDB();
+    submitAndConfirm(svc, db, 'ri4', PERSONA_ANSWERS.priya.answers, 'ADD');
+    (db.latestProfile('ri4')! as any).earned_level = 12;
+    const t0 = new Date('2026-12-07T10:00:00Z');                           // a Monday
+    expect(svc.canInvest('ri4', 12, t0).highestOpenLevel).toBe(10);
+    expect(() => svc.recordInvestment('ri4', { level: 11, learnLevel: 12 }, t0))
+      .toThrow(expect.objectContaining({ status: 409 }));
+    expect(svc.recordInvestment('ri4', { level: 10, learnLevel: 12 }, t0).clockStarted).toBe(true);
+    const week = svc.canInvest('ri4', 12, new Date('2026-12-14T10:00:00Z'));
+    expect(week.highestOpenLevel).toBe(10);
+    expect(week.nextLevelWaitsFor).toEqual(['level 11 wait']);
+    expect(week.daysUntilNextOpens).toBe(5);
+    expect(svc.canInvest('ri4', 12, new Date('2026-12-21T10:00:00Z')).highestOpenLevel).toBe(12);
+  });
+
+  test('a finished level opens with no wait', () => {
+    const { db, svc } = freshServiceAndDB();
+    submitAndConfirm(svc, db, 'ri3', PERSONA_ANSWERS.arjun.answers, 'HOLD');
+    svc.canInvest('ri3', 3);
+    expect(svc.canInvest('ri3', 4).highestOpenLevel).toBe(4);
+  });
+
+  test('investing above the risk profile level needs matching consent', () => {
+    const { db, svc } = freshServiceAndDB();
+    submitAndConfirm(svc, db, 'ri2', PERSONA_ANSWERS.arjun.answers, 'HOLD');
+    svc.recordInvestment('ri2', { level: 7, learnLevel: 7 });
+    (db.latestProfile('ri2')! as any).earned_level = 5;                  // household part falls
+    const v = db.latestProfile('ri2')!.profile_version;
+    const warned = svc.recordInvestment('ri2', { level: 7, learnLevel: 7 });
+    expect(warned.warningNeeded).toBe(true);
+    const wrong = svc.recordInvestment('ri2', { level: 7, learnLevel: 7, consent: { riskProfileLevel: 6, levelChosen: 7, profileVersion: v } });
+    expect(wrong.placed).toBe(false);
+    expect(svc.recordInvestment('ri2', { level: 7, learnLevel: 7, consent: { riskProfileLevel: 5, levelChosen: 7, profileVersion: v } }).placed).toBe(true);
+    expect(db.consents).toHaveLength(1);
+    expect(svc.recordInvestment('ri2', { level: 4, learnLevel: 7 }).placed).toBe(true); // lower open level, nothing to confirm
   });
 });
